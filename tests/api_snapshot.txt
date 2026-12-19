@@ -47,6 +47,7 @@ class ProbeResult(object)
     def assert_no_crash(self, *, required=True)
     def assert_not_called(self, tool, *, required=True)
     def assert_scenarios_exercised(self)
+    def assert_tool_result_delivered(self, tool=None, *, args=None, call_id=None, contains, required=True)
     def assert_within(self, seconds, *, required=True)
     fallbacks: property
     def gate(self)

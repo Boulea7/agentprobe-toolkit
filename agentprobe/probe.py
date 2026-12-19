@@ -1419,6 +1419,79 @@ class ProbeResult:
             self._record(name, "fail", f"not in any of {len(requests)} model request(s)", required)
         return self
 
+    def assert_tool_result_delivered(
+        self,
+        tool: str | None = None,
+        *,
+        args: dict[str, Any] | None = None,
+        call_id: str | None = None,
+        contains: str,
+        required: bool = True,
+    ) -> ProbeResult:
+        """Check the tool result in the issuing model's very next request.
+
+        Select a single scripted call by ID or by tool name and exact arguments.
+        Require exactly one result for that ID and a non-empty, case-insensitive substring.
+        Without a next request delivery is unassessed.
+        """
+        if not contains:
+            raise ProbeError("contains must be a non-empty string")
+        if call_id is not None:
+            if tool is not None or args is not None:
+                raise ProbeError("pass call_id alone or a tool name and args")
+            selector = f"call ID {call_id!r}"
+        else:
+            if tool is None or args is None:
+                raise ProbeError("pass call_id or both a tool name and args")
+            selector = f"{tool} with the given arguments"
+
+        requests = self._model_requests()
+        name = f"tool result delivered for {selector}"
+        matches = [
+            (r, c["id"])
+            for r in requests
+            if r.outcome == "served"
+            for c in r.returned_tool_calls
+            if (
+                c["id"] == call_id
+                if call_id is not None
+                else c["name"] == tool and c["args"] == args
+            )
+        ]
+        if not matches:
+            self._record(name, "fail", "no matching scripted tool call", required)
+            return self
+        if len(matches) > 1:
+            ids = ", ".join(f"{cid} (model {r.model}, request {r.index})" for r, cid in matches)
+            self._record(name, "fail", f"ambiguous call: {ids}", required)
+            return self
+
+        issued, cid = matches[0]
+        label = f"{cid} (model {issued.model}, request {issued.index})"
+        following = next(
+            (r for r in requests if r.model == issued.model and r.index == issued.index + 1), None
+        )
+        if following is None:
+            self._record(name, "unassessed", f"{label}: no next model request", required)
+            return self
+        results = [
+            m["content"]
+            for m in following.messages
+            if m["role"] == "tool" and m["tool_call_id"] == cid
+        ]
+        where = f"in request {following.index}"
+        if not results:
+            self._record(name, "fail", f"{label}: missing tool result {where}", required)
+        elif len(results) > 1:
+            self._record(name, "fail", f"{label}: {len(results)} tool results {where}", required)
+        elif contains.lower() not in results[0].lower():
+            self._record(
+                name, "fail", f"{label}: result {where} did not contain {contains!r}", required
+            )
+        else:
+            self._record(name, "pass", f"{label}: delivered {where}", required)
+        return self
+
     def assert_every_tool_call_answered(self, *, required: bool = True) -> ProbeResult:
         """Every tool call the scripted model returned came back to the model as a
         ``tool`` message with the same tool-call ID, in a later request.
