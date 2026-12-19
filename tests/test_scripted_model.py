@@ -696,6 +696,106 @@ class TestLateAndIsolation:
 # ---------------------------------------------------------------------------
 
 
+class TestToolResultDelivered:
+    @pytest.mark.parametrize("swap", [False, True])
+    def test_follows_ids_in_reverse_message_order(self, swap):
+        def agent(q):
+            ai = llm.invoke(q)
+            results = [
+                ToolMessage("DENIED" if swap else "PAID", tool_call_id="b"),
+                ToolMessage("PAID" if swap else "DENIED", tool_call_id="a"),
+            ]
+            return llm.invoke([ai, *results]).content
+
+        with probe(enforce=False) as p:
+            llm = p.model(
+                script.tool_calls(
+                    script.tool_call("lookup", {"order": 1}, id="a"),
+                    script.tool_call("lookup", {"order": 2}, id="b"),
+                ),
+                script.reply("done"),
+            ).langchain()
+            r = p.run(agent, "check")
+            r.assert_no_crash().assert_every_tool_call_answered()
+            if swap:
+                with pytest.raises(AssertionError, match="a .*did not contain"):
+                    r.assert_tool_result_delivered("lookup", args={"order": 1}, contains="DENIED")
+            else:
+                assert (
+                    r.assert_tool_result_delivered("lookup", args={"order": 1}, contains="denied")
+                    is r
+                )
+                r.assert_tool_result_delivered(call_id="b", contains="PAID")
+
+    def test_conflicting_results_for_one_id_fail_even_when_one_matches(self):
+        def agent(q):
+            ai = llm.invoke(q)
+            return llm.invoke(
+                [ai, ToolMessage("DENIED", tool_call_id="a"), ToolMessage("PAID", tool_call_id="a")]
+            ).content
+
+        with probe(enforce=False) as p:
+            llm = p.model(
+                script.tool_call("lookup", {"order": 1}, id="a"), script.reply("done")
+            ).langchain()
+            r = p.run(agent, "check")
+            r.assert_no_crash()
+            with pytest.raises(AssertionError, match="a .*2 tool results.*request 2"):
+                r.assert_tool_result_delivered(call_id="a", contains="DENIED")
+            assert r.assertions[-1].status == "fail"
+            with pytest.raises(ProbeError, match="contains"):
+                r.assert_tool_result_delivered(call_id="a", contains="")
+
+    def test_ambiguous_calls_list_ids_and_require_an_exact_match(self):
+        with probe(enforce=False) as p:
+            llm = p.model(
+                script.tool_calls(
+                    script.tool_call("lookup", {"order": 1}, id="a"),
+                    script.tool_call("lookup", {"order": 1}, id="b"),
+                ),
+                script.reply("done"),
+            ).langchain()
+
+            def agent(q):
+                ai = llm.invoke(q)
+                return llm.invoke([ai, ToolMessage("ok", tool_call_id="b")]).content
+
+            r = p.run(agent, "check")
+            r.assert_tool_result_delivered(call_id="b", contains="ok")
+            with pytest.raises(AssertionError, match="ambiguous.*a .*b "):
+                r.assert_tool_result_delivered("lookup", args={"order": 1}, contains="ok")
+            with pytest.raises(AssertionError, match="no matching"):
+                r.assert_tool_result_delivered("lookup", args={}, contains="ok")
+            with pytest.raises(ProbeError, match="call_id"):
+                r.assert_tool_result_delivered("lookup", call_id="b", contains="ok")
+
+    def test_other_model_and_later_request_cannot_supply_missing_result(self):
+        def agent(q):
+            ai = llm.invoke(q)
+            result = ToolMessage("ok", tool_call_id="a")
+            other.invoke([ai, result])
+            llm.invoke([ai, HumanMessage("ok")])
+            return llm.invoke([ai, result]).content
+
+        with probe(enforce=False) as p:
+            llm = p.model(
+                script.tool_call("lookup", {}, id="a"), script.reply("retry"), script.reply("done")
+            ).langchain()
+            other = p.model(script.reply("other")).langchain()
+            r = p.run(agent, "check")
+            r.assert_no_crash().assert_every_tool_call_answered()
+            with pytest.raises(AssertionError, match="a .*missing.*request 2"):
+                r.assert_tool_result_delivered(call_id="a", contains="ok")
+            assert r.assertions[-1].status == "fail"
+
+    def test_no_next_request_is_unassessed(self):
+        with probe() as p:
+            llm = p.model(script.tool_call("lookup", {}, id="a")).langchain()
+            r = p.run(lambda q: llm.invoke(q).content, "check")
+            r.assert_tool_result_delivered(call_id="a", contains="ok", required=False)
+            assert r.assertions[-1].status == "unassessed"
+
+
 class TestEveryToolCallAnswered:
     def test_passes_when_results_come_back(self):
         with probe() as p:

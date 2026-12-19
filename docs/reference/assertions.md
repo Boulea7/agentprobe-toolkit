@@ -40,6 +40,15 @@ For a probe with a scripted model (`p.model(...)`). See [Script the model](../gu
 
 They are **unassessed**, not passed, when the run ended before the model could have seen the evidence (for example, right after it returned tool calls). They **fail** only when later requests reached the model without it. Called on a probe with no scripted model, they raise `ProbeError`.
 
+To catch results swapped between calls, use `assert_tool_result_delivered`:
+
+```python
+result.assert_tool_result_delivered("lookup", args={"order": 1}, contains="DENIED")
+result.assert_tool_result_delivered(call_id="order-2", contains="PAID")
+```
+
+Give the exact tool name and arguments (use `args={}` for no arguments), or just the call ID. No match fails, and ambiguous matches fail with a list of IDs. The next request to the same model must include exactly one `tool` message with that ID. Its content must include the non-empty `contains` string (case-insensitive). Message order doesn't matter. A later request can't make up for a missing result. If there is no next request, the check is unassessed.
+
 ## Tool-call assertions
 
 | Assertion | Passes when | Available |
