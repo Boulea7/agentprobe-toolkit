@@ -353,6 +353,16 @@ while True:
 
 ## Agents that call the OpenAI SDK directly
 
+Install the OpenAI SDK and AgentProbe's supported LangChain extra:
+
+```bash
+pip install "agentprobe-toolkit[langchain]" openai
+```
+
+Even for a direct SDK app, `sweep()` uses `langchain_core.messages.AIMessage`
+to construct scripted responses. The base package and `openai` alone do not
+provide this dependency; your app does not need to use LangChain itself.
+
 The OpenAI SDK's `client.chat.completions.create()` and `parse()` are intercepted too, on every
 client (sync and async, including Azure and OpenAI-compatible base URLs): the sweep returns real
 `ChatCompletion` objects (chunks with `stream=True`), so your parsing code runs unchanged.
@@ -365,7 +375,8 @@ langchain-core. If your app pins older LangChain or LangGraph versions than the 
 
 Tools are the difference. An SDK agent runs plain functions itself, which the sweep can't stub on
 its own, so by default it **skips every scenario that would run a tool** and says so in the
-report: no real tool code runs. Tell it where the agent looks its tools up, and it stubs them
+report: no real tool code runs. Pass `tools_from` to name the agent's tool lookup;
+the sweep stubs those functions
 for each scenario:
 
 ```py
