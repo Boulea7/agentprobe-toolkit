@@ -394,7 +394,7 @@ class TestProbeResult:
             "Inferred (heuristics over the call log)",
         ]
         d = json.loads(json.dumps(r.to_dict(), default=str))
-        assert d["schema_version"] == "1.5"
+        assert d["schema_version"] == "1.6"
         assert set(d) >= {"observed", "asserted", "inferred", "gate"}
         assert d["gate"]["passed"] is True
 

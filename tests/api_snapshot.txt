@@ -11,7 +11,7 @@ class GateReport(object)
 class ModelBudgetExceeded(ModelCallRejected)
 class ModelCallAfterProbe(ModelCallRejected)
 class ModelCallRecord(object)
-    fields: model, index, front_end, outcome, messages, tools_offered, step, step_description, returned_content, returned_tool_calls, fault, provider, retry_after, detail, after_probe_end
+    fields: model, index, front_end, outcome, messages, tools_offered, step, step_description, returned_content, returned_tool_calls, fault, provider, retry_after, detail, after_probe_end, run_index
     def to_dict(self)
 class ModelCallRejected(AgentProbeError)
 class Probe(object)
@@ -44,7 +44,7 @@ class ProbeResult(object)
     def assert_called_with(self, tool, /, *args, **kwargs)
     def assert_every_tool_call_answered(self, *, required=True)
     def assert_model_calls_at_most(self, n, *, required=True)
-    def assert_model_received(self, pattern, *, role=None, required=True)
+    def assert_model_received(self, pattern, *, role=None, request=None, model=None, required=True)
     def assert_no_crash(self, *, required=True)
     def assert_not_called(self, tool, *, required=True)
     def assert_scenarios_exercised(self)
@@ -56,7 +56,7 @@ class ProbeResult(object)
     retries: property
     def summary(self)
     def to_dict(self)
-SCHEMA_VERSION = '1.5'
+SCHEMA_VERSION = '1.6'
 class ScenarioEvidence(object)
     fields: rule_id, tool, description, required, planned, injected, tool_calls, boundary_reached, status
 class ScriptExhausted(ModelCallRejected)

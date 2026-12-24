@@ -10,6 +10,7 @@ import sys
 import textwrap
 import xml.etree.ElementTree as ET
 from importlib.resources import files
+from pathlib import Path
 
 import pytest
 
@@ -159,10 +160,35 @@ def test_the_narrative_is_redacted():
     assert "[REDACTED:" in result.narrative()
 
 
+def test_scripted_request_numbers_validate_against_the_schema():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema = json.loads(
+        files("agentprobe").joinpath(f"schemas/result-{SCHEMA_VERSION}.json").read_text()
+    )
+    with probe() as p:
+        model = p.model(script.reply("done"))
+        result = p.run(lambda _: model.langchain().invoke("hello"), "q")
+    report = result.to_dict()
+    call = report["observed"]["model_calls"][0]
+    assert call["run_index"] == 1
+    jsonschema.validate(report, schema)
+    call.update(run_index=None, outcome="late", after_probe_end=True)
+    jsonschema.validate(report, schema)
+
+
 def _schema() -> dict:
     return json.loads(
         files("agentprobe").joinpath(f"schemas/result-{SCHEMA_VERSION}.json").read_text()
     )
+
+
+def test_schema_1_6_keeps_trace_id_and_allows_later_1x_fields():
+    jsonschema = pytest.importorskip("jsonschema")
+    report = json.loads(json.dumps(_fallback().to_dict()))
+    report["observed"]["calls"][0]["trace_id"] = "0" * 32
+    report["observed"]["calls"][0]["future_field"] = True
+    report["future_top_level"] = "later 1.x"
+    jsonschema.validate(report, _schema())
 
 
 def test_the_published_schema_ships_for_this_version():
@@ -170,16 +196,37 @@ def test_the_published_schema_ships_for_this_version():
 
     pattern = _schema()["properties"]["schema_version"]["pattern"]
     assert re.fullmatch(pattern, SCHEMA_VERSION)
+    assert (
+        files("agentprobe").joinpath("schemas/result-1.6.json").read_bytes()
+        == Path(__file__).parents[1].joinpath("docs/schemas/result-1.6.json").read_bytes()
+    )
 
 
 def test_the_schema_accepts_later_1x_reports_and_rejects_older_ones():
     jsonschema = pytest.importorskip("jsonschema")
     report = json.loads(json.dumps(_fallback().to_dict()))
-    later = {**report, "schema_version": "1.6", "added_later": True}
+    later = {**report, "schema_version": "1.7", "added_later": True}
     later["observed"]["calls"][0]["run_index"] = 3  # a field a later version adds
+    later["observed"]["calls"][0]["status"] = "new_status"
+    later["observed"]["scenarios"][0]["status"] = "new_scenario_status"
+    later["asserted"] = [
+        {"name": "future", "status": "new_assertion_status", "message": "", "required": True}
+    ]
     jsonschema.validate(later, _schema())  # within 1.x, fields are only added
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({**report, "schema_version": "1.4"}, _schema())
+
+
+def test_the_schema_keeps_accepting_1_5_reports_without_run_index():
+    jsonschema = pytest.importorskip("jsonschema")
+    report = json.loads(json.dumps(_model_loop().to_dict()))
+    report["schema_version"] = "1.5"
+    report["observed"]["model_calls"][0].pop("run_index")
+    jsonschema.validate(report, _schema())
+
+    report["schema_version"] = SCHEMA_VERSION
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(report, _schema())
 
 
 @pytest.mark.parametrize("case", list(NARRATIVES))

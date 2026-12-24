@@ -79,9 +79,9 @@ from agentprobe.faults import (
     ToolCallTimeout,
 )
 from agentprobe.script import Step
-from agentprobe.scripted_model import ModelCallRecord, ScriptedModel
+from agentprobe.scripted_model import ModelCallRecord, ScriptedModel, _RequestOrder
 
-SCHEMA_VERSION = "1.5"
+SCHEMA_VERSION = "1.6"
 
 _tracer = get_tracer(__name__)
 
@@ -1011,6 +1011,7 @@ class ProbeResult:
     #: Gate failures from scripted models: rejected requests and unused steps.
     model_problems: list[str] = field(default_factory=list)
     scripted_models: int = 0
+    _model_owner: object = field(default=None, repr=False, compare=False)
     _redactor: Redactor = field(default_factory=Redactor, repr=False, compare=False)
     # Report-only registration metadata, including tools that were never called.
     # Exact assertion comparisons continue to use each call's own signature.
@@ -1522,18 +1523,55 @@ class ProbeResult:
         return None
 
     def assert_model_received(
-        self, pattern: str | re.Pattern[str], *, role: str | None = None, required: bool = True
+        self,
+        pattern: str | re.Pattern[str],
+        *,
+        role: str | None = None,
+        request: int | None = None,
+        model: ScriptedModel | int | None = None,
+        required: bool = True,
     ) -> ProbeResult:
         """Some message sent to the scripted model matches *pattern* (a
         case-insensitive substring, or a compiled regex). ``role`` limits the search
         to ``"user"``, ``"assistant"``, ``"tool"`` or ``"system"`` messages.
+
+        ``request=N`` selects the Nth request started in this run (1-based).
+        ``model`` limits the search and numbering to one scripted model or its
+        1-based report number.
 
         Unassessed (not passed) when the run ended before the model could have
         received it; fails when later requests happened without it."""
         requests = self._model_requests()
         shown = pattern.pattern if isinstance(pattern, re.Pattern) else pattern
         name = f"model received {shown!r}" + (f" in a {role} message" if role else "")
-        for r in requests:
+        if model is not None:
+            if isinstance(model, ScriptedModel):
+                if model._order.owner is not self._model_owner:
+                    raise ProbeError("unknown scripted model for this run")
+                model = model._id
+            if (
+                isinstance(model, bool)
+                or not isinstance(model, int)
+                or not 1 <= model <= self.scripted_models
+            ):
+                raise ProbeError("unknown scripted model for this run")
+            requests = [r for r in requests if r.model == model]
+            name += f" on model {model}"
+        if request is not None:
+            if isinstance(request, bool) or not isinstance(request, int) or request < 1:
+                raise ProbeError("request must be a positive integer")
+            name += f" in request {request}"
+            if request > len(requests):
+                interrupted = self.still_running or self.cancelled or self.cancel_requested
+                status = "unassessed" if interrupted else "fail"
+                self._record(name, status, f"observed {len(requests)} model request(s)", required)
+                return self
+            # Reports group by model. Only a single model's records are already
+            # in start order, and its index can span several runs.
+            if model is None:
+                requests.sort(key=lambda r: r.run_index or 0)
+            requests = [requests[request - 1]]
+        for position, r in enumerate(requests, start=request or 1):
             for m in r.messages:
                 if role is not None and m["role"] != role:
                     continue
@@ -1544,10 +1582,17 @@ class ProbeResult:
                     else pattern.lower() in text.lower()
                 )
                 if hit:
-                    self._record(
-                        name, "pass", f"in model request {r.index} ({m['role']})", required
-                    )
+                    if model is not None:
+                        where = f"model {model} request {position} (run request {r.run_index})"
+                    elif request is not None:
+                        where = f"run request {r.run_index}"
+                    else:
+                        where = f"model request {r.index}"
+                    self._record(name, "pass", f"in {where} ({m['role']})", required)
                     return self
+        if request is not None:
+            self._record(name, "fail", "not in the selected request", required)
+            return self
         why = self._ended_before_next_request(requests)
         if why is not None:
             self._record(name, "unassessed", why, required)
@@ -2146,6 +2191,7 @@ class Probe:
         self._enforce = enforce
         self._results: list[ProbeResult] = []
         self._models: list[ScriptedModel] = []
+        self._request_order = _RequestOrder()
         #: For each run whose agent outlived its deadline: a check for "has it finished?".
         #: The interceptor keeps refusing that work's model and tool calls until it has.
         self._stragglers: list[Callable[[], bool]] = []
@@ -2271,19 +2317,11 @@ class Probe:
                 max_calls=max_calls,
                 allow_unused=allow_unused,
                 model_id=len(self._models) + 1,
+                order=self._request_order,
                 redactor=self._redactor,
             )
             self._models.append(m)
             return m
-
-    def _model_calls(self, since: dict[int, int] | None = None) -> list[ModelCallRecord]:
-        """Requests to every scripted model; with *since*, only those after each
-        model's count in it (a model created later contributes all its requests)."""
-        with self._lock:
-            models = list(self._models)
-        if since is None:
-            return [r for m in models for r in m.calls]
-        return [r for m in models for r in m.calls[since.get(id(m), 0) :]]
 
     def _model_problems(self) -> list[str]:
         with self._lock:
@@ -3000,16 +3038,6 @@ class Probe:
             calls, models = self._evidence_mark
             return calls, dict(models)
 
-    def _advance_evidence_mark(self) -> None:
-        with self._lock:
-            models = list(self._models)
-            calls = max(self._evidence_mark[0], len(self._calls))
-            marks = dict(self._evidence_mark[1])
-        for m in models:
-            marks[id(m)] = max(marks.get(id(m), 0), m._request_count())
-        with self._lock:
-            self._evidence_mark = (calls, marks)
-
     def _result(
         self,
         input: Any,
@@ -3030,6 +3058,8 @@ class Probe:
         first_call, model_marks = mark
         with self._lock:
             signatures = dict(self._signatures)
+            models = list(self._models)
+            model_ends = self._request_order.finish_run()
         result = ProbeResult(
             # The sentinel stays internal: an omitted input is reported as None,
             # as before.
@@ -3048,15 +3078,20 @@ class Probe:
             calls=self.calls[first_call:],
             scenarios=self.scenarios(),
             known_tools=list(self._known_tools),
-            model_calls=self._model_calls(since=model_marks),
+            model_calls=[
+                r
+                for m in models
+                for r in m.calls[model_marks.get(m._id, 0) : model_ends.get(m._id, 0)]
+            ],
             model_problems=self._model_problems(),
-            scripted_models=len(self._models),
+            scripted_models=len(models),
+            _model_owner=self._request_order.owner,
             _redactor=self._redactor,
             _signatures=signatures,
         )
         with self._lock:
             self._results.append(result)
-        self._advance_evidence_mark()
+            self._evidence_mark = (len(self._calls), model_ends)
         return result
 
     # ---- gate ------------------------------------------------------------------------

@@ -35,10 +35,10 @@ For a probe with a scripted model (`p.model(...)`). See [Script the model](../gu
 | Assertion | Passes when |
 |---|---|
 | `assert_model_calls_at_most(n)` | At most *n* requests reached the scripted model, rejected ones included |
-| `assert_model_received(pattern, *, role=None)` | A message sent to the model matches *pattern* (case-insensitive substring, or a compiled regex) |
+| `assert_model_received(pattern, *, role=None, request=None, model=None)` | A message sent to the model matches *pattern* (case-insensitive substring, or a compiled regex) |
 | `assert_every_tool_call_answered()` | Every tool call the model returned came back as a `tool` message with the same ID in a later request |
 
-They are **unassessed**, not passed, when the run ended before the model could have seen the evidence (for example, right after it returned tool calls). They **fail** only when later requests reached the model without it. Called on a probe with no scripted model, they raise `ProbeError`.
+By default, `assert_model_received` is **unassessed** when the run ended right after a response requesting tools and no later request carried the expected message. With `request=N`, it checks only the Nth request started in this run, counting within one scripted model if `model=` is given. A missing message in that request fails. Fewer than N requests also fails unless observation was interrupted, in which case the check is unassessed. `assert_every_tool_call_answered` is unassessed if the model returned no tool calls or a call had no later request. All scripted-model assertions raise `ProbeError` if the probe has no scripted model.
 
 To catch results swapped between calls, use `assert_tool_result_delivered` (*since 1.10*):
 
