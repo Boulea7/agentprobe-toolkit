@@ -681,6 +681,7 @@ class TestLateAndIsolation:
             llm.invoke("b")
         late = m.calls[-1]
         assert late.outcome == "late" and late.after_probe_end
+        assert late.run_index is None
         assert p.gate().passed
 
     def test_two_probes_do_not_share_state(self):
@@ -889,6 +890,198 @@ class TestEveryToolCallAnswered:
 
 
 class TestModelReceived:
+    def test_failed_record_does_not_consume_a_request_number(self, monkeypatch):
+        with probe() as p:
+            a = p.model(script.reply("ok"), script.reply("again"))
+            b = p.model(script.reply("broken"))
+            a.langchain().invoke("first")
+
+            def broken(*args, **kwargs):
+                raise ValueError("description failed")
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(script.Step, "describe", broken)
+                with pytest.raises(ValueError, match="description failed"):
+                    b.langchain().invoke("not recorded")
+            r = p.run(lambda _: a.langchain().invoke("second"), "q")
+            r.assert_no_crash().assert_model_received("second", request=2)
+            assert [c.run_index for c in r.model_calls] == [1, 2]
+            assert [c.run_index for c in a.calls] == [1, 2]
+            assert not b.calls
+
+    def test_parallel_record_construction_keeps_start_order(self, monkeypatch):
+        entered, release = threading.Event(), threading.Event()
+        describe = script.Step.describe
+
+        def delay(step, **kwargs):
+            if step.text == "slow":
+                entered.set()
+                assert release.wait(5)
+            return describe(step, **kwargs)
+
+        monkeypatch.setattr(script.Step, "describe", delay)
+        with probe() as p:
+            a = p.model(script.reply("fast"), script.reply("faster"))
+            b = p.model(script.reply("slow"))
+            first = threading.Thread(target=b.langchain().invoke, args=("first",))
+            first.start()
+            try:
+                assert entered.wait(5)
+                a.langchain().invoke("second")
+            finally:
+                release.set()
+                first.join(5)
+            assert not first.is_alive()
+            r = p.run(lambda _: a.langchain().invoke("last"), "q")
+            r.assert_model_received("first", request=1)
+            r.assert_model_received("last", model=a, request=2)
+            assert "model 1 request 2 (run request 3)" in r.assertions[-1].message
+            assert [c.run_index for c in r.model_calls] == [2, 3, 1]
+
+    def test_request_checks_only_the_selected_review(self):
+        with probe(enforce=False) as p:
+            chat = p.model(script.reply("next"), script.reply("end")).langchain()
+            chat.invoke("missing")
+            r = p.run(lambda _: chat.invoke("review"), "q")
+            r.assert_model_received("review")
+            r.assert_model_received("REVIEW", request=2, role="user")
+            with pytest.raises(AssertionError, match="request 1"):
+                r.assert_model_received("review", request=1, role="user")
+            assert r.assertions[-1].status == "fail"
+
+    def test_request_counts_within_the_run_even_for_one_model(self):
+        with probe() as p:
+            m = p.model(script.repeat(script.reply("ok"), times=4))
+            chat = m.langchain()
+            for offset in (0, 2):
+                chat.invoke("first")
+                r = p.run(lambda _: chat.invoke("second"), "q")
+                assert [c.index for c in r.model_calls] == [offset + 1, offset + 2]
+                assert [c.run_index for c in r.model_calls] == [1, 2]
+                r.assert_model_received("second", request=2, model=m)
+                assert "model 1 request 2 (run request 2)" in r.assertions[-1].message
+                r.assert_model_received("second", model=m)
+                assert "model 1 request 2 (run request 2)" in r.assertions[-1].message
+
+    def test_request_during_report_copy_belongs_to_the_next_run(self, monkeypatch):
+        with probe(enforce=False) as p:
+            a = p.model(script.reply("ok"), script.reply("ok"))
+            b = p.model(script.reply("ok"))
+            calls = type(a).calls
+
+            def copy_calls(model):
+                records = calls.__get__(model)
+                if model is a:
+                    # A new request arrives after A was copied, before B is copied.
+                    a.langchain().invoke("between")
+                return records
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(type(a), "calls", property(copy_calls))
+                first = p.run(lambda _: a.langchain().invoke("before"), "q")
+            second = p.run(lambda _: b.langchain().invoke("after"), "q")
+            assert [c.run_index for c in first.model_calls] == [1]
+            assert [c.run_index for c in second.model_calls] == [1, 2]
+            second.assert_model_received("between", request=1)
+
+    def test_interleaved_requests_keep_report_order(self):
+        with probe() as p:
+            a = p.model(script.reply("ok"), script.reply("ok"))
+            b = p.model(script.reply("ok"))
+            a.langchain().invoke("first")
+            b.langchain().invoke("middle")
+            r = p.run(lambda _: a.langchain().invoke("last"), "q")
+            assert [c["run_index"] for c in r.to_dict()["observed"]["model_calls"]] == [1, 3, 2]
+            r.assert_model_received("middle", request=2)
+            r.assert_model_received("last", request=2, model=a)
+            r.assert_model_received("middle", request=1, model=2)
+            r.assert_model_received("middle", request=2, model=a, required=False)
+            assert r.assertions[-1].status == "fail"
+
+    async def test_concurrent_requests_count_starts_not_completions(self, monkeypatch):
+        entered, release = threading.Event(), threading.Event()
+        real = _scripted_langchain._ai_message
+
+        def hold_first(served):
+            if served.content == "slow":
+                entered.set()
+                assert release.wait(5)
+            return real(served)
+
+        monkeypatch.setattr(_scripted_langchain, "_ai_message", hold_first)
+        with probe() as p:
+            a = p.model(script.reply("fast")).langchain()
+            b = p.model(script.reply("slow")).langchain()
+
+            async def ask(_):
+                first = asyncio.create_task(asyncio.to_thread(b.invoke, "first"))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    await a.ainvoke("second")
+                finally:
+                    release.set()
+                    await first
+
+            r = await p.arun(ask, "q")
+            r.assert_no_crash().assert_model_received("first", request=1)
+            assert [c.run_index for c in r.model_calls] == [2, 1]
+
+    def test_injected_request_counts_before_retry(self, monkeypatch):
+        monkeypatch.setattr(
+            "agentprobe.scripted_model._model_fault_exception", lambda _: TimeoutError()
+        )
+        with probe() as p:
+            chat = p.model(script.timed_out(provider="openai"), script.reply("ok")).langchain()
+            with pytest.raises(TimeoutError):
+                chat.invoke("first")
+            r = p.run(lambda _: chat.invoke("retry"), "q")
+            assert [(c.outcome, c.run_index) for c in r.model_calls] == [
+                ("injected", 1),
+                ("served", 2),
+            ]
+            r.assert_model_received("retry", request=2)
+
+    def test_rejection_counts_as_a_request(self):
+        with probe(enforce=False) as p:
+            a = p.model(script.reply("done")).langchain()
+            b = p.model(script.reply("done")).langchain()
+            a.invoke("first")
+            with pytest.raises(ScriptExhausted):
+                a.invoke("rejected")
+            r = p.run(lambda _: b.invoke("last"), "q")
+            r.assert_model_received("rejected", request=2)
+            r.assert_model_received("last", request=3)
+            assert not r.gate().passed
+
+    def test_finished_short_run_and_invalid_selectors(self):
+        with probe(enforce=False) as p, probe(enforce=False) as other:
+            a = p.model(script.reply("ok"))
+            unused = p.model(script.reply("ok"), allow_unused=True)
+            r = p.run(lambda _: a.langchain().invoke("first"), "q")
+            with pytest.raises(AssertionError, match="observed 1"):
+                r.assert_model_received("first", request=2)
+            with pytest.raises(AssertionError, match="observed 0"):
+                r.assert_model_received("first", model=unused, request=1)
+            assert r.assertions[-1].status == "fail"
+            for invalid in (0, -1, True, 1.5):
+                with pytest.raises(ProbeError, match="request"):
+                    r.assert_model_received("first", request=invalid)
+            for unknown in (0, True, 3, other.model(script.reply("x")), p.model(script.reply("y"))):
+                with pytest.raises(ProbeError, match="model"):
+                    r.assert_model_received("first", request=1, model=unknown)
+
+    async def test_interrupted_run_only_unassessed_for_missing_request(self):
+        with probe(enforce=False) as p:
+            p.model(script.reply("ok")).langchain().invoke("seen")
+
+            async def cancelled(_):
+                raise asyncio.CancelledError
+
+            r = await p.arun(cancelled, "q")
+            r.assert_model_received("missing", request=1, required=False)
+            r.assert_model_received("missing", request=2, required=False)
+            assert [a.status for a in r.assertions] == ["fail", "unassessed"]
+
     def _run(self, p: Any, *, bad_args: bool = True) -> Any:
         args = {"order": "1"} if bad_args else {"order_id": "1"}
         m = p.model(script.tool_call("lookup", args), script.reply("done"))
@@ -1128,7 +1321,7 @@ def test_to_dict_includes_model_calls():
         m = p.model(script.tool_call("lookup", raw_args="{"), script.reply("x"), max_calls=2)
         r = p.run(lambda q: agent_loop(m.langchain(), q), "x")
     d = json.loads(json.dumps(r.to_dict()))
-    assert d["schema_version"] == "1.5"
+    assert d["schema_version"] == "1.6"
     calls = d["observed"]["model_calls"]
     assert [c["outcome"] for c in calls] == ["served", "served"]
     assert calls[0]["returned_tool_calls"][0]["raw_args"] == "{"

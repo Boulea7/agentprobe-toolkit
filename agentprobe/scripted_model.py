@@ -165,6 +165,7 @@ class ModelCallRecord:
     retry_after: float | None = None
     detail: str | None = None  # why it was rejected
     after_probe_end: bool = False
+    run_index: int | None = None
 
     def __repr__(self) -> str:
         # Metadata only: messages and returned content stay out of tracebacks and logs.
@@ -266,6 +267,39 @@ def _model_fault_exception(fault: ModelFault) -> BaseException:
 # ---------------------------------------------------------------------------
 
 
+class _RequestOrder:
+    """One start order shared by the scripted models of a probe."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._started = 0
+        self._records: list[tuple[int, ModelCallRecord]] = []
+        self._positions: dict[int, int] = {}
+        self.owner = object()
+
+    def start(self) -> int:
+        with self._lock:
+            self._started += 1
+            return self._started
+
+    def record(self, started: int, record: ModelCallRecord) -> None:
+        with self._lock:
+            self._positions[record.model] = record.index
+            if record.after_probe_end:
+                return
+            pos = len(self._records)
+            while pos and self._records[pos - 1][0] > started:
+                self._records[pos - 1][1].run_index = pos + 1
+                pos -= 1
+            record.run_index = pos + 1
+            self._records.insert(pos, (started, record))
+
+    def finish_run(self) -> dict[int, int]:
+        with self._lock:
+            self._records.clear()
+            return self._positions.copy()
+
+
 class ScriptedModel:
     """Serves scripted steps in order; records every request. Create it with
     :meth:`agentprobe.testing.Probe.model`, not directly."""
@@ -277,6 +311,7 @@ class ScriptedModel:
         max_calls: int | None,
         allow_unused: bool,
         model_id: int,
+        order: _RequestOrder | None = None,
         redactor: Redactor | None = None,
     ) -> None:
         self._redactor = redactor if redactor is not None else Redactor()
@@ -332,6 +367,7 @@ class ScriptedModel:
         self._max_calls = max_calls
         self._allow_unused = allow_unused
         self._id = model_id
+        self._order = order if order is not None else _RequestOrder()
         self._lock = threading.Lock()
         self._delivered = [0] * len(steps)
         self._cursor = 0
@@ -382,6 +418,10 @@ class ScriptedModel:
                 return False
             return any(c.compute is not None for c in self._steps[self._cursor].calls)
 
+    def _append_record(self, started: int, record: ModelCallRecord) -> None:
+        self._order.record(started, record)
+        self._records.append(record)
+
     def _begin(
         self,
         messages: list[dict[str, Any]],
@@ -395,6 +435,7 @@ class ScriptedModel:
         A served request must be followed by :meth:`_end`."""
         with self._lock:
             index = len(self._records) + 1
+            started = self._order.start()
             rejection: ModelCallRejected | None = None
             if self._closed:
                 rejection = ModelCallAfterProbe(
@@ -421,7 +462,8 @@ class ScriptedModel:
                     "passed through by the scripted HTTP server"
                 )
             if rejection is not None:
-                self._records.append(
+                self._append_record(
+                    started,
                     ModelCallRecord(
                         model=self._id,
                         index=index,
@@ -431,7 +473,7 @@ class ScriptedModel:
                         tools_offered=tools_offered,
                         detail=str(rejection),
                         after_probe_end=rejection.outcome == "late",
-                    )
+                    ),
                 )
                 raise rejection
             pos = self._cursor
@@ -444,7 +486,8 @@ class ScriptedModel:
                 # record the failed attempt before raising so catching the error
                 # cannot make the gate pass (even with allow_unused).
                 self._attempts += 1
-                self._records.append(
+                self._append_record(
+                    started,
                     ModelCallRecord(
                         model=self._id,
                         index=index,
@@ -455,12 +498,12 @@ class ScriptedModel:
                         step=pos + 1,
                         step_description=step.describe(redactor=self._redactor),
                         detail=exc_text(exc),
-                    )
+                    ),
                 )
                 raise
             if not any(c.compute is not None for c in step.calls):
                 return self._serve(
-                    pos, step, step.calls, exception, messages, tools_offered, front_end
+                    pos, step, step.calls, exception, messages, tools_offered, front_end, started
                 )
             # Computed arguments run the user's function, which must not run under the
             # lock: it could read this model (a deadlock), or take long enough to hold
@@ -490,11 +533,12 @@ class ScriptedModel:
             with self._lock:
                 self._in_flight = False
                 if self._gave_up(abandoned):
-                    late = self._record_late(messages, tools_offered, front_end)
+                    late = self._record_late(messages, tools_offered, front_end, started)
                 else:
                     late = None
                     self._attempts += 1
-                    self._records.append(
+                    self._append_record(
+                        started,
                         ModelCallRecord(
                             model=self._id,
                             index=len(self._records) + 1,
@@ -505,7 +549,7 @@ class ScriptedModel:
                             step=pos + 1,
                             step_description=step.describe(redactor=self._redactor),
                             detail=str(failed),
-                        )
+                        ),
                     )
             if late is not None:
                 raise late from self._cause(exc)
@@ -513,8 +557,10 @@ class ScriptedModel:
         with self._lock:
             self._in_flight = False
             if self._gave_up(abandoned):
-                raise self._record_late(messages, tools_offered, front_end)
-            return self._serve(pos, step, resolved, exception, messages, tools_offered, front_end)
+                raise self._record_late(messages, tools_offered, front_end, started)
+            return self._serve(
+                pos, step, resolved, exception, messages, tools_offered, front_end, started
+            )
 
     def _gave_up(self, abandoned: threading.Event | None) -> bool:
         """The probe closed, or the caller stopped waiting, during a computation.
@@ -522,15 +568,22 @@ class ScriptedModel:
         return self._closed or (abandoned is not None and abandoned.is_set())
 
     def _record_late(
-        self, messages: list[dict[str, Any]], tools_offered: list[str], front_end: str
+        self,
+        messages: list[dict[str, Any]],
+        tools_offered: list[str],
+        front_end: str,
+        started: int | None = None,
     ) -> ModelCallAfterProbe:
         """Record a request whose computation finished, or failed, after nobody was
         waiting for it: not served, and not evidence either way. Called under the lock."""
+        if started is None:
+            started = self._order.start()
         late = ModelCallAfterProbe(
             "the probe closed, or the caller stopped waiting, while the step's arguments "
             "were being computed; this request was not served and is not evidence"
         )
-        self._records.append(
+        self._append_record(
+            started,
             ModelCallRecord(
                 model=self._id,
                 index=len(self._records) + 1,
@@ -540,7 +593,7 @@ class ScriptedModel:
                 tools_offered=tools_offered,
                 detail=str(late),
                 after_probe_end=True,
-            )
+            ),
         )
         return late
 
@@ -553,6 +606,7 @@ class ScriptedModel:
         messages: list[dict[str, Any]],
         tools_offered: list[str],
         front_end: str,
+        started: int,
     ) -> tuple[ModelCallRecord, Served]:
         """Consume the step and record the response. Called under the lock."""
         index = len(self._records) + 1
@@ -592,7 +646,7 @@ class ScriptedModel:
             provider=step.fault.provider if step.fault is not None else None,
             retry_after=step.fault.retry_after if step.fault is not None else None,
         )
-        self._records.append(record)
+        self._append_record(started, record)
         self._in_flight = True
         return record, served
 
@@ -652,12 +706,14 @@ class ScriptedModel:
         """Record an unsupported request and return the exception describing it."""
         with self._lock:
             late = self._closed
+            started = self._order.start()
             exc: ModelCallRejected = (
                 ModelCallAfterProbe(f"after the probe closed: {detail}")
                 if late
                 else UnsupportedModelRequest(detail)
             )
-            self._records.append(
+            self._append_record(
+                started,
                 ModelCallRecord(
                     model=self._id,
                     index=len(self._records) + 1,
@@ -667,7 +723,7 @@ class ScriptedModel:
                     tools_offered=tools_offered,
                     detail=str(exc),
                     after_probe_end=late,
-                )
+                ),
             )
         return exc
 

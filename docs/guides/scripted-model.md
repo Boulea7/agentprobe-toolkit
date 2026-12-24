@@ -284,12 +284,27 @@ Requests that arrive after the probe has closed (for example from an agent still
 | Assertion | Passes when | Unassessed when |
 |---|---|---|
 | `assert_model_calls_at_most(n)` | At most *n* requests reached the scripted model, rejected ones included | The agent is still running |
-| `assert_model_received(pattern, *, role=None)` | A message sent to the model matches *pattern* (a case-insensitive substring or a compiled regex). `role` is `"user"`, `"assistant"`, `"tool"` or `"system"`. | The run ended right after the model returned tool calls, so nothing after them was observable |
+| `assert_model_received(pattern, *, role=None, request=None, model=None)` | A message sent to the model matches *pattern* (a case-insensitive substring or a compiled regex). `role` is `"user"`, `"assistant"`, `"tool"` or `"system"`. | Without `request=`, the run ended right after a tool call. With `request=`, observation was interrupted before that request |
 | `assert_every_tool_call_answered()` | Every tool call the model returned came back as a `tool` message with the same ID in a later request, including several calls in one response | A call had no later request, or no tool calls were returned |
 
-**Unassessed is not passed**, and it fails a required assertion. An assertion only **fails** when there is evidence of absence: later requests reached the model and the expected message wasn't in them. `assert_every_tool_call_answered` checks that tool calls were completed. It says nothing about whether the task was done correctly.
+**Unassessed is not passed**, and it fails a required assertion. Without `request=`, later requests that lack the expected message are evidence of absence. `assert_every_tool_call_answered` checks that tool calls were completed. It says nothing about whether the task was done correctly.
 
 `result.model_calls` holds the requests since the previous result in the probe, as copies: editing them never changes the recorded evidence. Each record includes the outcome, the step served, the messages received (role, content, name, tool-call IDs), the tools offered and the tool calls returned. The records are also in `result.to_dict()`. Like `raw_args`, the messages in `result.model_calls` are the evidence as received, not redacted; `summary()` and `to_dict()` redact them.
+
+### Check one request
+
+A review sent a turn late can still pass `result.assert_model_received("review")`. To check that it arrived on time:
+
+```py
+result.assert_model_received("review", role="user", request=2)
+result.assert_model_received("review", role="user", request=2, model=reviewer)
+```
+
+For requests from A, B, A, the first check inspects B's request. If `reviewer` is A, the second inspects A's second request. Pass the object returned by `p.model(...)` or its 1-based `model` number from the report.
+
+`run_index` counts starts from 1 in each run, including rejections and injected faults. Late requests don't count. The report still groups requests by model, and `index` still counts across runs for that model.
+
+A missing message in an observed request fails. If the run finishes before request N, the failure reports how many requests were seen. If cancellation or a deadline cut observation short, a request that wasn't seen is unassessed.
 
 ## Limits
 
